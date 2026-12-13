@@ -191,10 +191,18 @@ def main() -> int:
             try:
                 setup_plot(*parse_setup(line[2:]))
             except ValueError as exc:
-                print(f"plotter: invalid setup: {exc}", file=sys.stderr, flush=True)
+                print(
+                    f"plotter: invalid setup: {exc}; received {line!r}",
+                    file=sys.stderr,
+                    flush=True,
+                )
         elif line.startswith("P-"):
             if not quantities:
-                print("plotter: received data before setup", file=sys.stderr, flush=True)
+                print(
+                    f"plotter: received data before setup: {line!r}",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 return
             try:
                 values = parse_values(line[2:])
