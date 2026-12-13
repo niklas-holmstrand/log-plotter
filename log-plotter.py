@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plot streamed values from stdin while passing timestamped log lines to stdout.
+"""Plot streamed values from a serial device while passing log lines to stdout.
 
 Setup lines start with the visible time scale in seconds, followed by
 colon-delimited name:min:max triples, for example:
@@ -16,10 +16,13 @@ from datetime import datetime
 import math
 import queue
 import re
+import subprocess
 import sys
 import threading
 import time
-from typing import NamedTuple
+from typing import NamedTuple, TextIO
+
+DEFAULT_DEVICE = "/dev/ttyACM0"
 
 
 class Quantity(NamedTuple):
@@ -66,16 +69,47 @@ def parse_values(text: str) -> list[float]:
         raise ValueError("data values must be numbers") from exc
 
 
-def read_input(events: queue.Queue) -> None:
-    """Read stdin away from the GUI thread so plotting remains responsive."""
-    for line in sys.stdin:
-        events.put(line.rstrip("\r\n"))
-    events.put(None)
+def open_serial_device(device: str) -> TextIO:
+    try:
+        subprocess.run(
+            ["stty", "-F", device, "115200", "raw", "-echo"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError as exc:
+        raise OSError("stty command was not found") from exc
+    except subprocess.CalledProcessError as exc:
+        detail = exc.stderr.strip()
+        raise OSError(
+            f"could not configure {device}: {detail or exc}"
+        ) from exc
+
+    try:
+        return open(device, "r", encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise OSError(f"could not open {device}: {exc}") from exc
+
+
+def read_input(events: queue.Queue[str | OSError | None], source: TextIO) -> None:
+    """Read the serial device away from the GUI thread."""
+    try:
+        for line in source:
+            events.put(line.rstrip("\r\n"))
+    except OSError as exc:
+        events.put(exc)
+    finally:
+        events.put(None)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
+    parser.add_argument(
+        "--device",
+        default=DEFAULT_DEVICE,
+        help=f"serial device to read (default: {DEFAULT_DEVICE})",
+    )
+    args = parser.parse_args()
 
     try:
         import matplotlib.pyplot as plt
@@ -87,9 +121,15 @@ def main() -> int:
         )
         return 2
 
-    events: queue.Queue[str | None] = queue.Queue()
+    try:
+        source = open_serial_device(args.device)
+    except OSError as exc:
+        print(f"plotter: {exc}", file=sys.stderr, flush=True)
+        return 1
+
+    events: queue.Queue[str | OSError | None] = queue.Queue()
     threading.Thread(
-        target=read_input, args=(events,), daemon=True
+        target=read_input, args=(events, source), daemon=True
     ).start()
 
     figure = plt.figure()
@@ -156,8 +196,10 @@ def main() -> int:
                 event = events.get_nowait()
             except queue.Empty:
                 break
-            if event is not None:
+            if isinstance(event, str):
                 process_line(event)
+            elif event is not None:
+                print(f"plotter: serial read failed: {event}", file=sys.stderr, flush=True)
 
         if samples and lines:
             x_values = [sample[0] for sample in samples]
