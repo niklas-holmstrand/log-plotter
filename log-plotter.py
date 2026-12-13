@@ -14,16 +14,21 @@ import argparse
 from collections import deque
 from datetime import datetime
 import math
+import os
 import queue
 import re
+import select
 import subprocess
 import sys
+import termios
 import threading
 import time
-from typing import NamedTuple, TextIO
+import tty
+from typing import Any, NamedTuple, TextIO
 
 DEFAULT_DEVICE = "/dev/ttyACM0"
 RECONNECT_INTERVAL = 1.0
+MAX_STORED_SAMPLES = 10_000
 
 
 class Quantity(NamedTuple):
@@ -97,6 +102,48 @@ def log_stdout(message: str) -> None:
     print(f"{timestamp} - {message}", flush=True)
 
 
+def enable_keyboard_zoom() -> tuple[int, list[Any]] | None:
+    if not sys.stdin.isatty():
+        print(
+            "plotter: stdin is not a terminal; keyboard zoom is disabled",
+            file=sys.stderr,
+        )
+        return None
+
+    fd = sys.stdin.fileno()
+    original_settings = None
+    try:
+        original_settings = termios.tcgetattr(fd)
+        tty.setcbreak(fd)
+        settings = termios.tcgetattr(fd)
+        settings[3] &= ~termios.ECHO
+        termios.tcsetattr(fd, termios.TCSANOW, settings)
+    except (OSError, termios.error) as exc:
+        if original_settings is not None:
+            try:
+                termios.tcsetattr(fd, termios.TCSADRAIN, original_settings)
+            except (OSError, termios.error) as restore_exc:
+                print(
+                    f"plotter: could not restore terminal settings: {restore_exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        print(
+            f"plotter: keyboard zoom is disabled: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    return fd, original_settings
+
+
+def zoom_time_range(window_seconds: float, key: str) -> float:
+    new_window = window_seconds / 2 if key == "+" else window_seconds * 2
+    if not math.isfinite(new_window) or new_window <= 0:
+        raise ValueError("time range is outside the supported numeric range")
+    return new_window
+
+
 def read_input(events: queue.Queue[str], device: str) -> None:
     """Keep reading the serial device, reconnecting after it disappears."""
     closed_logged = False
@@ -157,10 +204,11 @@ def main() -> int:
     quantities: list[Quantity] = []
     axes = []
     lines = []
-    samples: deque[tuple[float, list[float]]] = deque()
+    samples: deque[tuple[float, list[float]]] = deque(maxlen=MAX_STORED_SAMPLES)
     started_at = time.monotonic()
     latest_time = 0.0
     window_seconds = 60.0
+    keyboard_fd: int | None = None
 
     def setup_plot(new_window_seconds: float, new_quantities: list[Quantity]) -> None:
         nonlocal quantities, axes, lines, latest_time, started_at, window_seconds
@@ -215,10 +263,9 @@ def main() -> int:
                 return
             latest_time = time.monotonic() - started_at
             samples.append((latest_time, values))
-            while len(samples) > 1 and samples[0][0] < latest_time - window_seconds:
-                samples.popleft()
 
     def update(_frame: int):
+        nonlocal keyboard_fd, window_seconds
         while True:
             try:
                 event = events.get_nowait()
@@ -226,22 +273,63 @@ def main() -> int:
                 break
             process_line(event)
 
+        if keyboard_fd is not None:
+            try:
+                while select.select([keyboard_fd], [], [], 0)[0]:
+                    key = os.read(keyboard_fd, 1).decode("ascii", errors="ignore")
+                    if not key:
+                        keyboard_fd = None
+                        break
+                    if key in ("+", "-"):
+                        try:
+                            window_seconds = zoom_time_range(window_seconds, key)
+                        except ValueError as exc:
+                            print(f"plotter: {exc}", file=sys.stderr, flush=True)
+            except (OSError, ValueError) as exc:
+                print(
+                    f"plotter: keyboard input failed; zoom disabled: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                keyboard_fd = None
+
         if samples and lines:
-            x_values = [sample[0] for sample in samples]
-            for index, line in enumerate(lines):
-                line.set_data(x_values, [sample[1][index] for sample in samples])
             left = max(0.0, latest_time - window_seconds)
             right = max(window_seconds, latest_time)
+            visible_samples = [sample for sample in samples if sample[0] >= left]
+            x_values = [sample[0] for sample in visible_samples]
+            for index, line in enumerate(lines):
+                line.set_data(
+                    x_values, [sample[1][index] for sample in visible_samples]
+                )
             for ax in axes:
                 ax.set_xlim(left, right if right > left else left + 1)
         return lines
 
-    animation = FuncAnimation(
-        figure, update, interval=50, blit=False, cache_frame_data=False
-    )
-    # Keep a reference alive for as long as the GUI is open.
-    _ = animation
-    plt.show()
+    keyboard_state = enable_keyboard_zoom()
+    if keyboard_state is not None:
+        keyboard_fd = keyboard_state[0]
+    try:
+        animation = FuncAnimation(
+            figure, update, interval=50, blit=False, cache_frame_data=False
+        )
+        # Keep a reference alive for as long as the GUI is open.
+        _ = animation
+        plt.show()
+    finally:
+        if keyboard_state is not None:
+            try:
+                termios.tcsetattr(
+                    keyboard_state[0],
+                    termios.TCSADRAIN,
+                    keyboard_state[1],
+                )
+            except (OSError, termios.error) as exc:
+                print(
+                    f"plotter: could not restore terminal settings: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
     return 0
 
 

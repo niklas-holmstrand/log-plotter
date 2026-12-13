@@ -23,6 +23,14 @@ If the device is unavailable or disconnected (before or during bootloading from
 Arduino ide), the program retries the connection once per second. Connection state changes are written to standard
 output as timestamped `device opened` and `device closed` messages.
 
+### Keyboard zoom
+
+When stdin is an interactive terminal, focus the terminal running the plotter
+and press `+` to halve the visible time range (zoom in) or `-` to double it
+(zoom out). The keys take effect immediately; you do not need to press Enter.
+The plotter restores the terminal settings when the graph closes. It keeps up
+to the latest 10,000 samples in memory for zooming out.
+
 ## Input format
 
 Each input line starts with one of these prefixes:
