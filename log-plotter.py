@@ -23,6 +23,7 @@ import time
 from typing import NamedTuple, TextIO
 
 DEFAULT_DEVICE = "/dev/ttyACM0"
+RECONNECT_INTERVAL = 1.0
 
 
 class Quantity(NamedTuple):
@@ -91,15 +92,41 @@ def open_serial_device(device: str) -> TextIO:
         raise OSError(f"could not open {device}: {exc}") from exc
 
 
-def read_input(events: queue.Queue[str | OSError | None], source: TextIO) -> None:
-    """Read the serial device away from the GUI thread."""
-    try:
-        for line in source:
-            events.put(line.rstrip("\r\n"))
-    except OSError as exc:
-        events.put(exc)
-    finally:
-        events.put(None)
+def log_stdout(message: str) -> None:
+    timestamp = datetime.now().strftime("%H.%M.%S.%f")[:-3]
+    print(f"{timestamp} - {message}", flush=True)
+
+
+def read_input(events: queue.Queue[str], device: str) -> None:
+    """Keep reading the serial device, reconnecting after it disappears."""
+    closed_logged = False
+    while True:
+        try:
+            source = open_serial_device(device)
+        except OSError as exc:
+            if not closed_logged:
+                log_stdout("device closed")
+                print(f"plotter: could not open {device}: {exc}", file=sys.stderr, flush=True)
+                closed_logged = True
+            time.sleep(RECONNECT_INTERVAL)
+            continue
+
+        log_stdout("device opened")
+        closed_logged = False
+        try:
+            for line in source:
+                events.put(line.rstrip("\r\n"))
+        except OSError as exc:
+            print(f"plotter: serial read failed: {exc}", file=sys.stderr, flush=True)
+        finally:
+            try:
+                source.close()
+            except OSError as exc:
+                print(f"plotter: serial close failed: {exc}", file=sys.stderr, flush=True)
+
+        log_stdout("device closed")
+        closed_logged = True
+        time.sleep(RECONNECT_INTERVAL)
 
 
 def main() -> int:
@@ -121,15 +148,9 @@ def main() -> int:
         )
         return 2
 
-    try:
-        source = open_serial_device(args.device)
-    except OSError as exc:
-        print(f"plotter: {exc}", file=sys.stderr, flush=True)
-        return 1
-
-    events: queue.Queue[str | OSError | None] = queue.Queue()
+    events: queue.Queue[str] = queue.Queue()
     threading.Thread(
-        target=read_input, args=(events, source), daemon=True
+        target=read_input, args=(events, args.device), daemon=True
     ).start()
 
     figure = plt.figure()
@@ -165,8 +186,7 @@ def main() -> int:
     def process_line(line: str) -> None:
         nonlocal latest_time
         if line.startswith("L-"):
-            timestamp = datetime.now().strftime("%H.%M.%S.%f")[:-3]
-            print(timestamp + " - " + line[2:], flush=True)
+            log_stdout(line[2:])
         elif line.startswith("S-"):
             try:
                 setup_plot(*parse_setup(line[2:]))
@@ -196,10 +216,7 @@ def main() -> int:
                 event = events.get_nowait()
             except queue.Empty:
                 break
-            if isinstance(event, str):
-                process_line(event)
-            elif event is not None:
-                print(f"plotter: serial read failed: {event}", file=sys.stderr, flush=True)
+            process_line(event)
 
         if samples and lines:
             x_values = [sample[0] for sample in samples]
