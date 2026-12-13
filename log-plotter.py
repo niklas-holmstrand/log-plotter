@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Plot streamed values from stdin while passing timestamped log lines to stdout.
 
-Setup lines contain colon-delimited triples, for example:
-    S-temperature:0:100:pressure:0:10
+Setup lines start with the visible time scale in seconds, followed by
+colon-delimited name:min:max triples, for example:
+    S-10:temperature:0:100:pressure:0:10
 Data lines contain one value per quantity, separated by whitespace or commas:
     P-21.5,1.02
 """
@@ -12,6 +13,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from datetime import datetime
+import math
 import queue
 import re
 import sys
@@ -26,13 +28,20 @@ class Quantity(NamedTuple):
     maximum: float
 
 
-def parse_setup(text: str) -> list[Quantity]:
+def parse_setup(text: str) -> tuple[float, list[Quantity]]:
     fields = text.split(":")
-    if len(fields) % 3 or not fields:
-        raise ValueError("expected colon-delimited name:min:max triples")
+    if len(fields) < 4 or (len(fields) - 1) % 3:
+        raise ValueError("expected seconds followed by name:min:max triples")
+
+    try:
+        window_seconds = float(fields[0])
+    except ValueError as exc:
+        raise ValueError("time scale must be a number of seconds") from exc
+    if not math.isfinite(window_seconds) or window_seconds <= 0:
+        raise ValueError("time scale must be a finite number greater than zero")
 
     quantities = []
-    for index in range(0, len(fields), 3):
+    for index in range(1, len(fields), 3):
         name = fields[index].strip()
         if not name:
             raise ValueError("quantity names cannot be empty")
@@ -44,7 +53,7 @@ def parse_setup(text: str) -> list[Quantity]:
         if minimum >= maximum:
             raise ValueError(f"minimum must be less than maximum for {name!r}")
         quantities.append(Quantity(name, minimum, maximum))
-    return quantities
+    return window_seconds, quantities
 
 
 def parse_values(text: str) -> list[float]:
@@ -66,15 +75,7 @@ def read_input(events: queue.Queue) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--window",
-        type=float,
-        default=60.0,
-        help="number of recent seconds to keep visible (default: 60)",
-    )
-    args = parser.parse_args()
-    if args.window <= 0:
-        parser.error("--window must be greater than 0")
+    parser.parse_args()
 
     try:
         import matplotlib.pyplot as plt
@@ -98,10 +99,12 @@ def main() -> int:
     samples: deque[tuple[float, list[float]]] = deque()
     started_at = time.monotonic()
     latest_time = 0.0
+    window_seconds = 60.0
 
-    def setup_plot(new_quantities: list[Quantity]) -> None:
-        nonlocal quantities, axes, lines, latest_time, started_at
+    def setup_plot(new_window_seconds: float, new_quantities: list[Quantity]) -> None:
+        nonlocal quantities, axes, lines, latest_time, started_at, window_seconds
         quantities = new_quantities
+        window_seconds = new_window_seconds
         samples.clear()
         latest_time = 0.0
         started_at = time.monotonic()
@@ -126,7 +129,7 @@ def main() -> int:
             print(timestamp + " - " + line[2:], flush=True)
         elif line.startswith("S-"):
             try:
-                setup_plot(parse_setup(line[2:]))
+                setup_plot(*parse_setup(line[2:]))
             except ValueError as exc:
                 print(f"plotter: invalid setup: {exc}", file=sys.stderr, flush=True)
         elif line.startswith("P-"):
@@ -144,7 +147,7 @@ def main() -> int:
                 return
             latest_time = time.monotonic() - started_at
             samples.append((latest_time, values))
-            while len(samples) > 1 and samples[0][0] < latest_time - args.window:
+            while len(samples) > 1 and samples[0][0] < latest_time - window_seconds:
                 samples.popleft()
 
     def update(_frame: int):
@@ -160,8 +163,8 @@ def main() -> int:
             x_values = [sample[0] for sample in samples]
             for index, line in enumerate(lines):
                 line.set_data(x_values, [sample[1][index] for sample in samples])
-            left = max(0.0, latest_time - args.window)
-            right = max(args.window, latest_time)
+            left = max(0.0, latest_time - window_seconds)
+            right = max(window_seconds, latest_time)
             for ax in axes:
                 ax.set_xlim(left, right if right > left else left + 1)
         return lines
