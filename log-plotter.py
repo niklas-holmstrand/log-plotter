@@ -30,6 +30,10 @@ DEFAULT_DEVICE = "/dev/ttyACM0"
 RECONNECT_INTERVAL = 1.0
 MAX_STORED_SAMPLES = 10_000
 
+_LOG_LOCK = threading.Lock()
+_RECORDING_FILE: TextIO | None = None
+_RECORDING_ACTIVE = False
+
 
 class Quantity(NamedTuple):
     name: str
@@ -98,8 +102,56 @@ def open_serial_device(device: str) -> TextIO:
 
 
 def log_stdout(message: str) -> None:
-    timestamp = datetime.now().strftime("%H.%M.%S.%f")[:-3]
-    print(f"{timestamp} - {message}", flush=True)
+    with _LOG_LOCK:
+        timestamp = datetime.now().strftime("%H.%M.%S.%f")[:-3]
+        output = (
+            _RECORDING_FILE
+            if _RECORDING_ACTIVE and _RECORDING_FILE is not None
+            else sys.stdout
+        )
+        print(f"{timestamp} - {message}", file=output, flush=True)
+
+
+def toggle_recording() -> None:
+    global _RECORDING_ACTIVE, _RECORDING_FILE
+
+    with _LOG_LOCK:
+        if _RECORDING_ACTIVE:
+            _RECORDING_ACTIVE = False
+            return
+
+        if _RECORDING_FILE is None:
+            try:
+                _RECORDING_FILE = open("recording.log", "w", encoding="utf-8")
+            except OSError as exc:
+                print(
+                    f"plotter: could not create recording.log: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return
+
+        timestamp = datetime.now().strftime("%H.%M.%S.%f")[:-3]
+        print(f"{timestamp} - recording started", file=sys.stdout, flush=True)
+        _RECORDING_ACTIVE = True
+
+
+def close_recording() -> None:
+    global _RECORDING_ACTIVE, _RECORDING_FILE
+
+    with _LOG_LOCK:
+        _RECORDING_ACTIVE = False
+        if _RECORDING_FILE is not None:
+            try:
+                _RECORDING_FILE.close()
+            except OSError as exc:
+                print(
+                    f"plotter: could not close recording.log: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            finally:
+                _RECORDING_FILE = None
 
 
 def enable_keyboard_zoom() -> tuple[int, list[Any]] | None:
@@ -285,6 +337,8 @@ def main() -> int:
                             window_seconds = zoom_time_range(window_seconds, key)
                         except ValueError as exc:
                             print(f"plotter: {exc}", file=sys.stderr, flush=True)
+                    elif key == " ":
+                        toggle_recording()
             except (OSError, ValueError) as exc:
                 print(
                     f"plotter: keyboard input failed; zoom disabled: {exc}",
@@ -317,6 +371,7 @@ def main() -> int:
         _ = animation
         plt.show()
     finally:
+        close_recording()
         if keyboard_state is not None:
             try:
                 termios.tcsetattr(

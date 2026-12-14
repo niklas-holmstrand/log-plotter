@@ -23,13 +23,20 @@ If the device is unavailable or disconnected (before or during bootloading from
 Arduino ide), the program retries the connection once per second. Connection state changes are written to standard
 output as timestamped `device opened` and `device closed` messages.
 
-### Keyboard zoom
+### Keyboard controls
 
 When stdin is an interactive terminal, focus the terminal running the plotter
-and press `+` to halve the visible time range (zoom in) or `-` to double it
-(zoom out). The keys take effect immediately; you do not need to press Enter.
-The plotter restores the terminal settings when the graph closes. It keeps up
-to the latest 10,000 samples in memory for zooming out.
+and press `+` to halve the visible time range (zoom in), `-` to double it
+(zoom out), or Space to toggle log recording. The keys take effect immediately;
+you do not need to press Enter.
+
+The first Space press creates `recording.log` in the current directory and
+starts writing timestamped log entries there instead of to standard output.
+Standard output receives a `recording started` message. Press Space again to
+resume logging to standard output; subsequent recordings in the same run append
+to the existing `recording.log`. An active recording is closed when the graph
+closes. The plotter restores the terminal settings when the graph closes. It
+keeps up to the latest 10,000 samples in memory for zooming out.
 
 ## Input format
 
@@ -37,7 +44,8 @@ Each input line starts with one of these prefixes:
 
 ### Log message: `L-`
 
-The text following `L-` is written to standard output with the current time:
+The text following `L-` is written to standard output with the current time,
+or to `recording.log` while recording:
 
 ```text
 L-Motor started
